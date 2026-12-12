@@ -48,7 +48,11 @@ jobs:
       - name: Giải mã nguồn (mã nguồn nằm khóa trong nguon.enc)
         env:
           MAC_SRC_KEY: ${{ secrets.MAC_SRC_KEY }}
-        run: python giai_ma.py
+        # cryptography cài vào môi trường RIÊNG: cài chung thì Nuitka máy Intel quét nó và hỏng (run 48926172618)
+        run: |
+          python -m venv "$RUNNER_TEMP/giai_ma"
+          "$RUNNER_TEMP/giai_ma/bin/pip" install -q cryptography
+          "$RUNNER_TEMP/giai_ma/bin/python" giai_ma.py
 
       # Khoá license / Telegram / Apps Script KHÔNG nằm trong repo.
       # Chúng cất trong GitHub Secrets, chỉ ghép vào đúng lúc này.
