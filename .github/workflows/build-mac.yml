@@ -1,0 +1,134 @@
+name: Build app Mac
+# Kho CÔNG KHAI (12/12/2026): mã nguồn nằm khóa trong nguon.enc, giải mã bằng secret MAC_SRC_KEY.
+
+# Chạy khi bấm nút Run workflow trong tab Actions
+# 11/12/2026: đóng gói bằng NUITKA (dịch ra mã máy, khó bung mã + lấy khoá) giống bản Win, thay PyInstaller.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Bản phát hành nhận file zip (build-moi = bản thật, build-thu = chạy thử)"
+        default: build-moi
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false          # 1 máy hỏng thì các máy khác vẫn build tiếp
+      matrix:
+        runner: [macos-15, macos-15-intel]      # chip Apple (M) / chip Intel
+        app:
+          - FB_Radar_PlusPlus:fb_radar_plusplus.py
+          - FB_Radar_Plus:fb_radar_plus.py
+          - FB_Radar:fb_radar.py
+    runs-on: ${{ matrix.runner }}
+    name: ${{ matrix.app }} ${{ matrix.runner }}
+    timeout-minutes: 150
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Kiểm tra máy build và giao diện Tk
+        run: |
+          echo "Chip máy build: $(uname -m)"
+          python -c "import sys, platform; print('Python', sys.version); print('Chip Python:', platform.machine())"
+          python -c "import tkinter; print('Tk OK', tkinter.TkVersion)"
+
+      - name: Cài thư viện
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Giải mã nguồn (mã nguồn nằm khóa trong nguon.enc)
+        env:
+          MAC_SRC_KEY: ${{ secrets.MAC_SRC_KEY }}
+        run: python giai_ma.py
+
+      # Khoá license / Telegram / Apps Script KHÔNG nằm trong repo.
+      # Chúng cất trong GitHub Secrets, chỉ ghép vào đúng lúc này.
+      - name: Ghép secret vào mã nguồn
+        env:
+          LICENSE_VK_PLUSPLUS: ${{ secrets.LICENSE_VK_PLUSPLUS }}
+          LICENSE_VK_PLUS:  ${{ secrets.LICENSE_VK_PLUS }}
+          LICENSE_VK_RADAR: ${{ secrets.LICENSE_VK_RADAR }}
+          TELE_TOKEN:       ${{ secrets.TELE_TOKEN }}
+          TELE_ID:          ${{ secrets.TELE_ID }}
+          APPS_SCRIPT_ID:   ${{ secrets.APPS_SCRIPT_ID }}
+        run: python inject_secrets.py
+
+      - name: Tạo icon
+        run: |
+          python -c "from PIL import Image; Image.open('avatar.ico').save('avatar_1024.png')"
+          mkdir -p avatar.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s avatar_1024.png --out "avatar.iconset/icon_${s}x${s}.png" >/dev/null
+            d=$((s*2))
+            sips -z $d $d avatar_1024.png --out "avatar.iconset/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns avatar.iconset -o avatar.icns
+
+      - name: Đóng gói bằng Nuitka
+        run: |
+          set -e
+          NAME="${{ matrix.app }}"; SRC="${NAME##*:}"; NAME="${NAME%%:*}"
+          ARCH=$(uname -m)
+          echo "NAME=$NAME" >> "$GITHUB_ENV"; echo "ARCH=$ARCH" >> "$GITHUB_ENV"; echo "SRC=$SRC" >> "$GITHUB_ENV"
+          python -m nuitka --standalone --macos-create-app-bundle \
+            --macos-app-name="$NAME" --macos-app-icon=avatar.icns --macos-target-arch="$ARCH" \
+            --output-filename="$NAME" --output-dir=out \
+            --enable-plugin=tk-inter \
+            --include-package=customtkinter --include-package=selenium --include-package=groq \
+            --include-package-data=customtkinter --include-package-data=selenium \
+            --include-module=PIL._tkinter_finder --include-module=websocket --include-module=openpyxl \
+            --assume-yes-for-downloads --jobs=4 "$SRC"
+          B=$(basename "$SRC" .py)
+          mv "out/$B.app" "out/$NAME.app"
+          ls "out/$NAME.app/Contents/MacOS/"
+
+          # Xác nhận file chạy đúng chip, sai là dừng luôn chứ không gửi khách file hỏng
+          GOT=$(lipo -archs "out/$NAME.app/Contents/MacOS/$NAME")
+          echo "$NAME -> chip trong file: $GOT"
+          case " $GOT " in *" $ARCH "*) ;; *) echo "SAI CHIP: cần $ARCH, file lại là $GOT"; exit 1 ;; esac
+
+      - name: Mở thử app 40 giây (phải không bị thoát lỗi)
+        run: |
+          APP="out/$NAME.app/Contents/MacOS/$NAME"
+          "$APP" > run.log 2>&1 &
+          PID=$!
+          sleep 40
+          if kill -0 $PID 2>/dev/null; then
+            echo "✔ App vẫn đang chạy sau 40 giây"; kill $PID || true
+          else
+            wait $PID; RC=$?
+            echo "✘ App thoát sớm (mã $RC):"; cat run.log; exit 1
+          fi
+          if grep -iE "Traceback|ModuleNotFoundError|ImportError" run.log; then echo "✘ Có lỗi khi mở"; cat run.log; exit 1; fi
+          tail -20 run.log || true
+
+      - name: Nén zip
+        run: |
+          # ditto giữ đúng cấu trúc .app (zip thường làm hỏng app Mac)
+          ditto -c -k --keepParent "out/$NAME.app" "${NAME}_mac_${ARCH}.zip"
+          ls -lh ./*_mac_*.zip
+
+      # 12/12/2026: tự cập nhật bản Mac — app đọc <tên>_mac_<chip>.update.json trên bds-tools v2
+      - name: Tạo thông tin tự cập nhật (update.json)
+        run: python tao_update_json.py "$SRC" "${NAME}_mac_${ARCH}.zip"
+
+      - name: Thử tự cập nhật thật trên máy Mac (tải, ditto, thay gói .app, mở bản mới)
+        run: python thu_tu_cap_nhat.py "$SRC" "$NAME" "${NAME}_mac_${ARCH}.zip"
+
+      # Kho file tạm (artifact) của GitHub hay bị đầy -> gửi thẳng vào bản phát hành (kho công khai: file zip này vốn đã công khai cho khách tải)
+      - name: Gửi file zip vào bản phát hành
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || 'build-moi' }}"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes "file Mac dựng tự động"
+          gh release upload "$TAG" ./*_mac_*.zip ./*_mac_*.update.json --clobber -R "$GITHUB_REPOSITORY"
